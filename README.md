@@ -4,6 +4,8 @@ Mods and layouts for the [Herdr](https://herdr.dev) desktop app. Each folder is 
 
 ![Herdr with the Git control panel open next to Claude Code and Codex agents](preview.png)
 
+![Herdr with the Figma panel open while Claude Code agents design a poster](preview-figma.png)
+
 | Folder | Kind | What it is |
 |---|---|---|
 | [`git-control/`](git-control/RECIPE.md) | layout | One **Git control** side panel: commit graph, a GitHub-style pull request list with previews, and a branch switcher. Follows the space you're in. |
