@@ -1,0 +1,6 @@
+{
+  "layout:git-control": {
+    "cmd-g": "tabs-graph.graph",
+    "cmd-shift-b": "tabs-graph.branches"
+  }
+}

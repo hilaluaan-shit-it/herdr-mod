@@ -1,0 +1,6 @@
+.DS_Store
+.data/
+.avatars/
+gpui-kit.d.ts
+jsconfig.json
+*.error
