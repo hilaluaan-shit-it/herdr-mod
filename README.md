@@ -7,6 +7,14 @@ Mods and layouts for the [Herdr](https://herdr.dev) desktop app. Each folder is 
 | [`git-control/`](git-control/RECIPE.md) | layout | One **Git control** side panel: commit graph, a GitHub-style pull request list with previews, and a branch switcher. Follows the space you're in. |
 | [`figma/`](figma/RECIPE.md) | mod | Live Figma frames your agents are working on, with version history per agent, a design-system check, and a **Creative** mode for work without a design system. |
 
+### Git control
+
+![Git control layout: commit graph, pull requests and branches in one side panel](git-control/preview.png)
+
+### Figma
+
+![Figma mod: live frames from your agents with version history and a design-system check](figma/preview.png)
+
 ## Install
 
 Paste this to the agent in your Herdr window:
