@@ -1,31 +1,43 @@
 // Figma live preview for the right panel (the "figma" child of the panel stack).
-// Polls one Figma frame through the REST API. When the file changes it saves a
-// PNG snapshot plus a design-system check (token coverage, raw values, library
-// components) as a new version, and credits the herdr agents that were working
-// at that moment. Agents can add a message with a line in
+// Shows the Figma files and frames your agents work on, with a version per change:
+// agents' own screenshots, Figma desktop's screenshot after an agent edit (no token
+// needed, while the file is the front tab there), or with a token, the REST API's
+// render each time the file changes. Each version credits the herdr agents that
+// were working. Agents can add a message with a line in
 // ~/.herdr-design/ledger.jsonl: {"agent":"copy","msg":"hero headline"}.
 //
-// Two modes per file: "system" checks token coverage and raw values; "creative"
-// (for free-form work with no design system) hides those and shows what the
-// design uses instead: colors, fonts, type sizes and near-duplicates. Auto picks
-// creative when a frame binds no tokens, styles or library components; the
-// toggle in the tab row overrides it for that file.
-//
-// Token: ~/.herdr-design/figma-token (or $FIGMA_TOKEN in your login shell).
+// Token (optional): ~/.herdr-design/figma-token (or $FIGMA_TOKEN in your login shell).
 // Data: ~/.config/herdr-app/mods/figma-live/.data/<fileKey>/ (hidden: no reloads).
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
-import { agents, exec, theme, window, checking, notify, appHome, home, readTextFile } from "herdr";
+import { agents, exec, theme, settings, window, checking, notify, appHome, home, readTextFile } from "herdr";
 import * as fs from "fs/promises";
-import { analyze, parseLink } from "./analyze.js";
 import { Detector } from "./detect.js";
+import { designLines, diffLines } from "./design.js";
+import { Desktop } from "./desktop.js";
 
 const API = "https://api.figma.com/v1";
 const POLL_MS = 4000;
 const SCAN_MS = 5000;
 const ACTIVE_MS = 30 * 60 * 1000;   // a file counts as active this long after an agent touched it
 const safe = (id) => String(id).replace(/[^0-9A-Za-z]+/g, "-");
+// A version's message from its diff: the layers it changed.
+function changeText(diff) {
+  if (!diff || !(diff.add + diff.del)) return null;
+  const layers = [...new Set(diff.rows.filter((r) => r.kind === "+" || r.kind === "-").map((r) => r.text.split(" · ")[0]))];
+  return `changed ${layers.slice(0, 2).join(", ")}${layers.length > 2 ? ` +${layers.length - 2} more` : ""}`;
+}
+// A Figma link -> { fileKey, nodeId }, or null.
+function parseLink(link) {
+  const m = String(link ?? "").trim().match(/figma\.com\/(?:design|file|proto)\/([A-Za-z0-9]+)(?:\/branch\/([A-Za-z0-9]+))?[^?#]*(?:\?([^#]*))?/);
+  if (!m) return null;
+  const q = new URLSearchParams(m[3] ?? "");
+  const node = q.get("node-id");
+  return { fileKey: m[2] ?? m[1], nodeId: node ? node.replace(/-/g, ":") : null };
+}
+// A quick fingerprint of a screenshot, to tell whether it changed.
+function fnv(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(36) + s.length; }
 const MOD = "mods/figma-live";
 
 function ago(ms) {
@@ -46,10 +58,14 @@ export default class FigmaLive extends View {
   init(_props, cx) {
     this.t0 = Date.now();
     this.width = 360;
-    this.tab = "preview";          // preview | history | tokens
+    this.tab = "preview";          // preview | changes | graph
     this.cur = null;               // history index shown; null = latest (live)
-    this.marks = true;             // raw-value outlines on the image
-    this.filter = null;            // agent name filter in History
+    this.filter = null;            // agent name filter in Graph
+    this.graphScope = "file";      // file | frame: which versions the Graph shows
+    this.changeSel = null;         // nodeId picked in Changes
+    this.fileHist = {};            // fileKey -> { nodeId: history } for Changes and the Graph
+    this.queue = [];               // frames waiting for a Figma desktop capture
+    this.capturing = false;
     this.token = null;
     this.link = null; this.key = null;
     this.meta = null;              // { name, lastModified }
@@ -65,6 +81,8 @@ export default class FigmaLive extends View {
     this.followedAt = Date.now();
     this.showHidden = false;
     this.detector = new Detector();
+    this.desktop = new Desktop();
+    this.desktopLive = false;      // the open frame's file is the front tab in Figma desktop
     this.scanning = false;
     this.input = InputState.new({ placeholder: "Or paste a Figma link, then Enter" });
     this.input.on("submit", (_e, cx) => this.setLink(this.input.value(), cx));
@@ -94,8 +112,10 @@ export default class FigmaLive extends View {
     this.scanning = true;
     cx.spawn(async (cx) => {
       let changed = false, newest = null;
+      const designs = [];
       try {
         for (const e of await this.detector.scan()) {
+          if (e.kind === "context") { designs.push(e); continue; }
           const f = this.files[e.fileKey] ??= { key: e.fileKey, name: null, last: 0, edited: false, pinned: false, hidden: false, agents: {}, frames: {} };
           f.last = Math.max(f.last, e.at);
           f.edited ||= e.edit;
@@ -107,7 +127,8 @@ export default class FigmaLive extends View {
             if (!fr.by.includes(e.agent.name)) fr.by.push(e.agent.name);
             if (e.edit) fr.lastBy = e.agent.name;
           }
-          if (e.fileName && !f.name && !f.linkName) f.linkName = e.fileName;
+          // The newest link's name: a file renamed in Figma gets new links.
+          if (e.fileName && e.at >= (f.linkAt ?? 0)) { f.linkName = e.fileName; f.linkAt = e.at; }
           if (e.kind === "name" && f.frames[e.nodeId] && !f.frames[e.nodeId].name) f.frames[e.nodeId].name = e.name;
           if (e.kind === "shot" && e.nodeId) {
             if (await this.saveShot(e)) { f.frames[e.nodeId].shots = (f.frames[e.nodeId].shots ?? 0) + 1; if (e.at > this.followedAt && (!newest || e.at > newest.at)) newest = e; }
@@ -115,6 +136,10 @@ export default class FigmaLive extends View {
           if (e.edit && e.at > this.followedAt && (!newest || e.at > newest.at)) newest = e;
           changed = true;
         }
+        if (await this.applyDesigns(designs)) changed = true;
+        await this.queueEdited(cx);
+        if (await this.desktopNames()) changed = true;
+        if (this.key && this.view === "frame" && (this.tab !== "preview" || !this.fileHist[this.key.fileKey])) await this.loadFileHist(this.key.fileKey);
         if (await this.resolveNames()) changed = true;
       } catch (err) { console.log("figma-live scan", String(err)); }
       if (changed) await this.saveFiles();
@@ -150,7 +175,7 @@ export default class FigmaLive extends View {
     const w = Number(dims.match(/pixelWidth: (\d+)/)?.[1] ?? 1), h = Number(dims.match(/pixelHeight: (\d+)/)?.[1] ?? 1);
     const fr = this.files[e.fileKey]?.frames?.[e.nodeId];
     hist.push({ v: 0, at: e.at, source: "agent", frame: fr?.name ?? e.nodeId, nodeId: e.nodeId, snap: name, w, h,
-      agents: [e.agent.name], msg: `Screenshot from ${e.agent.name}`, ds: null });
+      agents: [e.agent.name], msg: `Screenshot from ${e.agent.name}` });
     hist.sort((a, b) => a.at - b.at).forEach((x, i) => { x.v = i + 1; });
     await fs.writeFile(`${dir}/history.json`, JSON.stringify(hist, null, 1));
     if (this.key?.fileKey === e.fileKey && this.key?.nodeId === e.nodeId) this.history = hist;
@@ -160,6 +185,76 @@ export default class FigmaLive extends View {
   recentFrame(fileKey) {
     const fr = Object.values(this.files[fileKey]?.frames ?? {}).sort((a, b) => b.last - a.last)[0];
     return fr?.id ?? null;
+  }
+
+  // What the agents' own get_design_context replies say a frame looks like, as layer lines
+  // (no Figma call of the panel's own). The newest reply per frame goes on its newest version
+  // if that has none, else becomes a new version (same picture) when the layers changed.
+  async applyDesigns(events) {
+    const newest = {};
+    for (const e of events) { const k = `${e.fileKey} ${e.nodeId}`; if (!newest[k] || e.at >= newest[k].at) newest[k] = e; }
+    let did = false;
+    for (const e of Object.values(newest)) {
+      const lines = designLines(e.code);
+      if (!lines.length) continue;
+      const fr = this.files[e.fileKey]?.frames?.[e.nodeId];
+      const dir = `${appHome()}/${MOD}/.data/${e.fileKey}/${safe(e.nodeId)}`;
+      const open = this.key?.fileKey === e.fileKey && this.key?.nodeId === e.nodeId;
+      const hist = open ? this.history : await this.readHist(dir);
+      if (hist.some((h) => h.linesAt === e.at)) continue;
+      const prev = hist[hist.length - 1];
+      const base = [...hist].reverse().find((x) => x.lines);
+      if (base && JSON.stringify(base.lines) === JSON.stringify(lines)) continue;
+      if (prev && !prev.lines) { prev.lines = lines; prev.linesAt = e.at; }
+      else {
+        const diff = base ? diffLines(base.lines, lines) : null;
+        hist.push({ v: hist.length + 1, at: e.at, linesAt: e.at, source: "design", frame: fr?.name ?? e.nodeId, nodeId: e.nodeId,
+          snap: prev?.snap ?? null, w: prev?.w ?? 0, h: prev?.h ?? 0, agents: [e.agent.name],
+          msg: changeText(diff) ?? `Read by ${e.agent.name}`, lines });
+      }
+      await exec("mkdir", ["-p", dir]);
+      await fs.writeFile(`${dir}/history.json`, JSON.stringify(hist, null, 1));
+      delete this.fileHist[e.fileKey];
+      did = true;
+    }
+    return did;
+  }
+
+  // Frames an agent edited in the last 2 minutes, in the file that's the front tab in Figma
+  // desktop: take their picture now, so new versions show without opening them.
+  async queueEdited(cx) {
+    if (this.token || this.desktop.blocked()) return;
+    const { active } = await this.desktop.read();
+    for (const f of Object.values(this.files)) {
+      if (!active.has(f.key)) continue;
+      for (const fr of Object.values(f.frames)) {
+        // At most once per frame every 3 minutes: Figma limits these calls per day.
+        if (!fr.edited || Date.now() - fr.last > 120000 || (fr.captured ?? 0) > fr.last || Date.now() - (fr.captured ?? 0) < 180000) continue;
+        fr.captured = Date.now();
+        this.enqueue(f.key, fr.id, null, cx);
+      }
+    }
+  }
+
+  // Real file titles from Figma desktop's tabs; frame names from its MCP server for the
+  // file in its front tab (a few per scan).
+  async desktopNames() {
+    let did = false;
+    const { titles, active } = await this.desktop.read();
+    for (const f of Object.values(this.files)) {
+      const title = titles[f.key];
+      if (title && f.name !== title) { f.name = title; did = true; }
+      if (!active.has(f.key)) continue;
+      // Figma desktop only knows nodes on the page you're looking at: ask again every 2 minutes.
+      const missing = Object.values(f.frames).filter((fr) => !fr.name && !fr.gone && !(Date.now() - (fr.asked || 0) < 120000))
+        .sort((a, b) => b.last - a.last).slice(0, 4);
+      for (const fr of missing) {
+        fr.asked = Date.now();
+        const name = await this.desktop.nodeName(f.key, fr.id);
+        if (name) { fr.name = name; did = true; }
+      }
+    }
+    return did;
   }
 
   // File and frame names from Figma, a few per scan, cached in files.json.
@@ -195,7 +290,11 @@ export default class FigmaLive extends View {
     this.key = { fileKey, nodeId: nodeId ?? null };
     this.link = `https://www.figma.com/design/${fileKey}/${nodeId ? `?node-id=${nodeId.replace(":", "-")}` : ""}`;
     this.view = "frame"; this.cur = null; this.meta = null; this.history = []; this.error = null; this.status = "loading";
-    cx.spawn(async (cx) => { await this.loadHistory(); this.tick(cx, !this.history.length); cx.notify(); });
+    cx.spawn(async (cx) => {
+      await this.loadHistory();
+      if (this.pendingAt) { const k = this.history.findIndex((h) => h.at === this.pendingAt); if (k >= 0 && k < this.history.length - 1) this.cur = k; this.pendingAt = null; }
+      this.tick(cx, !this.history.length); cx.notify();
+    });
     cx.notify();
   }
 
@@ -232,21 +331,6 @@ export default class FigmaLive extends View {
     this.openFrame(p.fileKey, p.nodeId, cx);
   }
 
-  // ---------- mode ----------
-  storedMode() {
-    if (!this.key) return null;
-    try { const v = localStorage.getItem(`mode:${this.key.fileKey}`); return v === "creative" || v === "system" ? v : null; } catch { return null; }
-  }
-  autoMode() {
-    const d = [...this.history].reverse().find((h) => h.ds)?.ds;
-    return d && !d.bound && !d.libComps && !d.styles?.length ? "creative" : "system";
-  }
-  mode() { return this.storedMode() ?? this.autoMode(); }
-  setMode(m, cx) {
-    try { localStorage.setItem(`mode:${this.key.fileKey}`, m); } catch {}
-    cx.notify();
-  }
-
   // One folder per frame: .data/<fileKey>/<nodeId>/ (history.json + snap-N.png).
   relDir() { return `${MOD}/.data/${this.key.fileKey}/${safe(this.key.nodeId ?? "first")}`; }
   dataDir() { return `${appHome()}/${this.relDir()}`; }
@@ -271,7 +355,7 @@ export default class FigmaLive extends View {
 
   tick(cx, force = false) {
     if (checking() || this.busy || !this.key) return;
-    if (!this.token) { this.status = "live"; return; }
+    if (!this.token) { this.status = "live"; this.tickDesktop(cx, force); return; }
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
@@ -299,6 +383,103 @@ export default class FigmaLive extends View {
     });
   }
 
+  // No token: Figma desktop's screenshot of the open frame, while its file is the front tab
+  // there; a changed image becomes a version. Not on every tick: only after an agent edited this file in the last minute, at most every
+  // 30 s, or when you press refresh. Each call counts against Figma's daily MCP limit.
+  tickDesktop(cx, force = false) {
+    if (!this.key?.nodeId || this.desktop.blocked()) return;
+    const f = this.files[this.key.fileKey];
+    const recent = Object.values(f?.agents ?? {}).some((a) => a.edits && Date.now() - a.last < 60000);
+    if (!force && (!recent || Date.now() - (this.desktopShotAt ?? 0) < 30000)) return;
+    this.desktopShotAt = Date.now();
+    this.busy = true;
+    cx.spawn(async (cx) => {
+      try {
+        const { fileKey, nodeId } = this.key;
+        this.desktopLive = await this.desktop.isActive(fileKey);
+        const png = this.desktopLive ? await this.desktop.screenshot(fileKey, nodeId) : null;
+        const last = this.history[this.history.length - 1];
+        if (png && fnv(png) !== last?.hash) this.enqueue(fileKey, nodeId, png, cx);
+      } catch (e) { console.log("figma-live desktop", String(e)); }
+      this.busy = false;
+      cx.notify();
+    });
+  }
+
+  enqueue(fileKey, nodeId, png, cx) {
+    const k = `${fileKey} ${nodeId}`, q = this.queue.find((x) => x.k === k);
+    if (q) { if (png) q.png = png; } else this.queue.push({ k, fileKey, nodeId, png });
+    this.drain(cx);
+  }
+
+  // One capture at a time.
+  drain(cx) {
+    if (this.capturing || !this.queue.length) return;
+    this.capturing = true;
+    const job = this.queue.shift();
+    cx.spawn(async (cx) => {
+      try { await this.captureDesktop(job); } catch (e) { console.log("figma-live capture", String(e)); }
+      this.capturing = false;
+      cx.notify();
+      this.drain(cx);
+    });
+  }
+
+  async readHist(dir) {
+    try { return JSON.parse(await fs.readFile(`${dir}/history.json`, "utf8")); } catch { return []; }
+  }
+
+  // A version through Figma desktop: its screenshot, when the picture changed.
+  async captureDesktop({ fileKey, nodeId, png }) {
+    if (!(await this.desktop.isActive(fileKey))) return;
+    png ??= await this.desktop.screenshot(fileKey, nodeId);
+    if (!png) return;
+    const dir = `${appHome()}/${MOD}/.data/${fileKey}/${safe(nodeId)}`;
+    const open = this.key?.fileKey === fileKey && this.key?.nodeId === nodeId;
+    const hist = open ? this.history : await this.readHist(dir);
+    const prev = hist[hist.length - 1];
+    const fr = this.files[fileKey]?.frames?.[nodeId];
+    if (fr) fr.captured = Date.now();
+    const hash = fnv(png);
+    if (prev?.hash === hash) return;
+    const at = Date.now(), file = `live-${at}.png`;
+    await exec("mkdir", ["-p", dir]);
+    await fs.writeFile(`${dir}/.tmp.b64`, png);
+    const dec = await exec("base64", ["-D", "-i", `${dir}/.tmp.b64`, "-o", `${dir}/${file}`]);
+    await exec("rm", ["-f", `${dir}/.tmp.b64`]);
+    if (dec.code !== 0) return;
+    const dims = (await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", `${dir}/${file}`])).stdout;
+    const w = Number(dims.match(/pixelWidth: (\d+)/)?.[1] ?? 1), h = Number(dims.match(/pixelHeight: (\d+)/)?.[1] ?? 1);
+    const { who, notes } = await this.credit(fileKey, prev?.at ?? 0);
+    const msg = notes.map((n) => n.msg).filter(Boolean).join(" · ") || (prev ? "Changed in Figma" : "First live view");
+    hist.push({ v: hist.length + 1, at, source: "desktop", frame: fr?.name ?? nodeId, nodeId, snap: file, w, h, hash, agents: who, msg });
+    hist.forEach((x, i) => { x.v = i + 1; });
+    await exec("mkdir", ["-p", dir]);
+    await fs.writeFile(`${dir}/history.json`, JSON.stringify(hist, null, 1));
+    delete this.fileHist[fileKey];
+  }
+
+  // Every frame's versions in a file, for the Graph. Re-read after a capture.
+  async loadFileHist(fileKey) {
+    const base = `${appHome()}/${MOD}/.data/${fileKey}`;
+    const r = await exec("/bin/sh", ["-c", 'ls "$1" 2>/dev/null', "sh", base]);
+    const out = {};
+    for (const d of r.stdout.split("\n").filter(Boolean)) {
+      const hist = await this.readHist(`${base}/${d}`);
+      if (hist.length) out[hist[hist.length - 1].nodeId ?? d.replace("-", ":")] = hist;
+    }
+    this.fileHist[fileKey] = out;
+  }
+
+  // Who made the change since `since`: ledger notes, the agents the detector saw edit this
+  // file, or else the agents working right now.
+  async credit(fileKey, since) {
+    const editors = Object.values(this.files[fileKey]?.agents ?? {}).filter((a) => a.edits && a.last > since - 15000).map((a) => a.name);
+    const working = editors.length ? editors : [...new Set(agents().filter((a) => a.status === "working").map(agentName))];
+    const notes = await this.ledgerSince(since);
+    return { who: [...new Set([...notes.map((n) => n.agent).filter(Boolean), ...working])], notes };
+  }
+
   async firstFrame(fileKey) {
     const f = await this.api(`/files/${fileKey}?depth=2`);
     const page = f.document?.children?.[0];
@@ -314,9 +495,9 @@ export default class FigmaLive extends View {
     const nodes = await this.api(`/files/${fileKey}/nodes?ids=${encodeURIComponent(nodeId)}`);
     const entry = nodes.nodes?.[nodeId];
     if (!entry?.document) throw new Error("Figma can't find that frame. Copy its link again.");
-    const ds = analyze(entry);
+    const box = entry.document.absoluteBoundingBox ?? { width: 1, height: 1 };
     // About 2x the panel width, so it stays sharp; Figma allows 0.01–4.
-    const scale = Math.min(2, Math.max(0.1, (this.width * 2) / Math.max(1, ds.frame.width)));
+    const scale = Math.min(2, Math.max(0.1, (this.width * 2) / Math.max(1, box.width)));
     const img = await this.api(`/images/${fileKey}?ids=${encodeURIComponent(nodeId)}&format=png&scale=${scale.toFixed(2)}`);
     const url = img.images?.[nodeId];
     if (!url) throw new Error("Figma didn't render the frame. It may be empty or too large.");
@@ -329,46 +510,14 @@ export default class FigmaLive extends View {
     const prev = this.history[this.history.length - 1];
     // Credit the agents whose Figma edits on this file the detector saw since the last version;
     // if none, the agents working right now.
-    const since = prev?.at ?? 0;
-    const editors = Object.values(this.files[fileKey]?.agents ?? {}).filter((a) => a.edits && a.last > since - 15000).map((a) => a.name);
-    const working = editors.length ? editors : [...new Set(agents().filter((a) => a.status === "working").map(agentName))];
-    const notes = await this.ledgerSince(since);
-    const who = [...new Set([...notes.map((n) => n.agent).filter(Boolean), ...working])];
-    const summary = notes.map((n) => n.msg).filter(Boolean).join(" · ") || (this.mode() === "creative" ? this.creativeDiff(prev?.ds, ds) : this.diffText(prev?.ds, ds));
+    const { who, notes } = await this.credit(fileKey, prev?.at ?? 0);
+    const summary = notes.map((n) => n.msg).filter(Boolean).join(" · ") || (prev ? "Frame changed" : "First snapshot");
     this.history.push({
-      v, at: Date.now(), lastModified: meta.lastModified, frame: ds.frame.name, nodeId,
-      snap: file, w: ds.frame.width, h: ds.frame.height, agents: who, msg: summary,
-      ds: { ...ds, issues: ds.issues.slice(0, 60) },
+      v, at: Date.now(), lastModified: meta.lastModified, frame: entry.document.name, nodeId,
+      snap: file, w: box.width, h: box.height, agents: who, msg: summary,
     });
     if (this.cur !== null) this.cur = this.cur; // keep looking at the old one if you were
     await this.saveHistory();
-  }
-
-  diffText(a, b) {
-    if (!a) return "First snapshot";
-    const parts = [];
-    if (b.coverage !== a.coverage) parts.push(`coverage ${a.coverage}% → ${b.coverage}%`);
-    if (b.raw !== a.raw) parts.push(`${b.raw - a.raw > 0 ? "+" : ""}${b.raw - a.raw} raw values`);
-    if (b.libComps !== a.libComps) parts.push(`${b.libComps} library components`);
-    return parts.join(", ") || "Frame changed";
-  }
-
-  // What changed, in a designer's words: colors and fonts added or dropped.
-  creativeDiff(a, b) {
-    if (!a) return "First snapshot";
-    const pa = a.palette, pb = b.palette;
-    if (!pa || !pb) return "Frame changed";
-    const parts = [];
-    const diff = (x, y, key) => [y.filter((v) => !x.some((w) => w[key] === v[key])), x.filter((v) => !y.some((w) => w[key] === v[key]))];
-    const [addC, dropC] = diff(pa.colors, pb.colors, "hex");
-    if (addC.length) parts.push(`added ${addC.length} color${addC.length > 1 ? "s" : ""} (${addC.slice(0, 3).map((c) => c.hex).join(", ")})`);
-    if (dropC.length) parts.push(`dropped ${dropC.length} color${dropC.length > 1 ? "s" : ""}`);
-    const [addF, dropF] = diff(pa.fonts, pb.fonts, "family");
-    for (const f of addF) parts.push(`new font: ${f.family}`);
-    for (const f of dropF) parts.push(`dropped font: ${f.family}`);
-    if (pb.sizes.length !== pa.sizes.length) parts.push(`${pb.sizes.length} type sizes (was ${pa.sizes.length})`);
-    if (pb.images !== pa.images) parts.push(`${pb.images} images`);
-    return parts.join(", ") || "Layout or content changed";
   }
 
   async ledgerSince(t) {
@@ -496,203 +645,185 @@ export default class FigmaLive extends View {
         .child(Input.new(this.input).flex_1().h_full().text_size(11.5).text_color(t.foreground)))
       .when(Boolean(this.error), (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(this.error)))
       .when(!this.token, (e) => e.child(div().pt(4).text_size(11).text_color(t.dim)
-        .child("Previews come from the screenshots your agents take. Optional: save a Figma token in ~/.herdr-design/figma-token to refresh after every edit and check the design system.")));
+        .child("Previews come from the screenshots your agents take. With the Figma desktop app open on the file, the panel also takes its own screenshot after each agent edit. Optional: save a Figma token in ~/.herdr-design/figma-token to render every change.")));
     return this.scroll("files-scroll", content);
   }
 
-  // A version that came from an agent's own get_screenshot: no design-system data with it.
-  agentShotCard(h) {
+  // Where a version came from: an agent's screenshot, Figma desktop, or the API's render.
+  versionCard(h) {
     const t = theme();
     return v_flex().mx(12).mt(10).p(10).gap(4).rounded(8).border(1).border_color(t.border).bg(t.background)
       .child(h_flex().items_center().justify_between().gap(8)
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`Screenshot from ${h.agents[0] ?? "an agent"}`))
+        .child(div().text_size(12).font_semibold().text_color(t.foreground).child(h.source === "desktop" ? "Live from Figma desktop" : h.source === "agent" ? `Screenshot from ${h.agents[0] ?? "an agent"}`
+          : h.source === "design" ? `Layers read by ${h.agents[0] ?? "an agent"}` : `Rendered by Figma${h.agents.length ? ` · ${h.agents.join(", ")}` : ""}`))
         .child(this.pill(ago(h.at), t.dim)))
-      .child(div().text_size(11.5).text_color(t.dim).child(this.token
-        ? "Taken by the agent in its session. The design-system check runs on versions the panel renders itself."
-        : "Taken by the agent in its session. New versions appear each time an agent takes a screenshot of this frame."));
-  }
-
-  dsCard(h) {
-    const t = theme();
-    const d = h.ds;
-    const good = t.ansi2, warn = t.ansi3, bad = t.ansi1;
-    const lvl = d.coverage >= 90 ? good : d.coverage >= 60 ? warn : bad;
-    const libs = d.styles.filter((s) => s.remote).length + d.comps.filter((c) => c.remote).length;
-    const syncPill = libs ? this.pill("library linked", good) : d.bound ? this.pill("local tokens only", warn) : this.pill("no design system", bad);
-    const stat = (n, label, color) => v_flex().flex_1().min_w(0)
-      .child(div().text_size(14).font_semibold().text_color(color ?? t.foreground).child(String(n)))
-      .child(div().text_size(10.5).text_color(t.dim).truncate().child(label));
-    const barW = Math.max(40, this.width - 28 - 24 - 110 - 40);
-    return v_flex().mx(12).mt(10).p(10).gap(8).rounded(8).border(1).border_color(t.border).bg(t.background)
-      .child(h_flex().items_center().justify_between().gap(8)
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Design system"))
-        .child(syncPill))
-      .child(h_flex().items_center().gap(8)
-        .child(div().text_size(11.5).text_color(t.muted).flex_none().child("Token coverage"))
-        .child(div().w(barW).h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(lvl).w(Math.round(barW * d.coverage / 100))))
-        .child(div().text_size(12).font_semibold().text_color(lvl).child(`${d.coverage}%`)))
-      .child(h_flex().gap(6)
-        .child(stat(d.bound, "bound values"))
-        .child(stat(d.raw, "raw values", d.raw > 3 ? bad : d.raw ? warn : null))
-        .child(stat(d.libComps, "library comps"))
-        .child(stat(d.localComps, "local comps", d.localComps ? warn : null)))
-      .when(d.issues.length > 0, (e) => e.child(v_flex().gap(3).children(
-        d.issues.slice(0, 4).map((i, k) => h_flex().id(`iss-${k}`).gap(6).items_start()
-          .child(div().mt(5).size(6).flex_none().rounded(3).bg(warn))
-          .child(div().min_w(0).text_size(11.5).text_color(t.muted).child(`${i.node}: ${i.what} is not a token`))))
-        .when(d.issues.length > 4, (e2) => e2.child(div().text_size(11).text_color(t.dim).child(`+${d.issues.length - 4} more in Tokens`)))));
-  }
-
-  swatch(id, hex, size = 22) {
-    const t = theme();
-    return div().id(id).size(size).flex_none().rounded(5).bg(hex).border(1).border_color(t.border).tooltip(hex);
-  }
-
-  paletteCard(h) {
-    const t = theme();
-    const p = h.ds?.palette;
-    const card = v_flex().mx(12).mt(10).p(10).gap(8).rounded(8).border(1).border_color(t.border).bg(t.background)
-      .child(h_flex().items_center().justify_between().gap(8)
-        .child(div().text_size(12).font_semibold().text_color(t.foreground).child("What's in use"))
-        .child(this.pill("creative", t.ansi5)));
-    if (!p) return card.child(div().text_size(11.5).text_color(t.dim).child("This snapshot is from before creative mode. Press refresh to read its colors and fonts."));
-    const near = p.nearColors.length + p.nearSizes.length;
-    const label = (text) => div().text_size(11).text_color(t.dim).child(text);
-    return card
-      .child(label(`${p.colors.length} colors${p.gradients ? ` · ${p.gradients} gradients` : ""}${p.images ? ` · ${p.images} images` : ""}`))
-      .child(h_flex().flex_wrap().gap(5).children(p.colors.slice(0, 24).map((c, i) => this.swatch(`sw-${i}`, c.hex))))
-      .when(p.colors.length > 24, (e) => e.child(label(`+${p.colors.length - 24} more in In use`)))
-      .child(label(`${p.fonts.length} font${p.fonts.length === 1 ? "" : "s"}`))
-      .children(p.fonts.slice(0, 4).map((f, i) => h_flex().id(`ft-${i}`).gap(8).items_center()
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(f.family))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${f.weights.join(" ")} · ${f.uses}×`))))
-      .when(p.sizes.length > 0, (e) => e
-        .child(label(`${p.sizes.length} type sizes`))
-        .child(h_flex().flex_wrap().gap(4).children(p.sizes.map((z, i) =>
-          div().id(`sz-${i}`).px(6).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(`${z.size}`)))))
-      .child(near
-        ? v_flex().gap(3)
-          .child(div().text_size(11.5).font_semibold().text_color(t.ansi3).child(`${near} near-duplicate${near > 1 ? "s" : ""}: probably meant to be the same`))
-          .children(p.nearColors.slice(0, 4).map(([a, b], i) => h_flex().id(`nc-${i}`).gap(5).items_center().text_size(11.5).text_color(t.muted)
-            .child(this.swatch(`nca-${i}`, a, 12)).child(div().child(a)).child(div().text_color(t.dim).child("≈"))
-            .child(this.swatch(`ncb-${i}`, b, 12)).child(div().child(b))))
-          .children(p.nearSizes.slice(0, 3).map(([a, b], i) => div().id(`ns-${i}`).text_size(11.5).text_color(t.muted).child(`type ${a} ≈ ${b} px`)))
-        : div().text_size(11.5).text_color(t.ansi2).child("No near-duplicate colors or sizes"));
-  }
-
-  usageView() {
-    const t = theme();
-    const h = this.history[this.cur ?? this.history.length - 1];
-    const p = h?.ds?.palette;
-    if (!p) return v_flex().p(14).text_size(12).text_color(t.dim).child(h ? "Press refresh to read this frame's colors and fonts." : "No snapshot yet.");
-    const group = (title, count) => h_flex().pt(12).pb(4).gap(6).text_size(11).font_semibold().text_color(t.muted)
-      .child(title.toUpperCase()).child(div().text_color(t.dim).child(String(count)));
-    const nearSet = new Set(p.nearColors.flat());
-    const content = v_flex().px(12).pb(14)
-      .child(group("Colors", p.colors.length))
-      .children(p.colors.map((c, i) => h_flex().id(`uc-${i}`).py(3).gap(8).items_center()
-        .child(this.swatch(`ucs-${i}`, c.hex, 16))
-        .child(div().flex_1().text_size(12).text_color(t.foreground).child(c.hex))
-        .when(nearSet.has(c.hex), (e) => e.child(this.pill("near-duplicate", t.ansi3)))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${c.uses}×`))))
-      .child(group("Fonts", p.fonts.length))
-      .children(p.fonts.map((f, i) => h_flex().id(`uf-${i}`).py(3).gap(8).items_center()
-        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(f.family))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(`weights ${f.weights.join(", ")} · ${f.uses}×`))))
-      .child(group("Type sizes", p.sizes.length))
-      .children(p.sizes.map((z, i) => h_flex().id(`uz-${i}`).py(3).gap(8).items_center()
-        .child(div().flex_1().text_size(12).text_color(t.foreground).child(`${z.size} px`))
-        .when(p.nearSizes.some((n) => n.includes(z.size)), (e) => e.child(this.pill("near-duplicate", t.ansi3)))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(`${z.uses}×`))))
-      .child(group("Other", p.gradients + p.images))
-      .child(div().text_size(12).text_color(t.muted).child(`${p.gradients} gradients · ${p.images} images`));
-    return this.scroll("usage-scroll", content);
+      .child(div().text_size(11.5).text_color(t.dim).child(h.source === "desktop"
+        ? `${h.msg}${h.agents.length ? ` · ${h.agents.join(", ")}` : ""}. Taken after an agent edit while this file is the front tab in Figma desktop.`
+        : h.source === "agent" ? "Taken by the agent in its session. New versions appear each time an agent takes a screenshot of this frame."
+        : h.source === "design" ? `${h.msg}. The picture is the last one taken; what changed is in Changes.`
+        : h.msg ?? ""));
   }
 
   previewView() {
     const t = theme();
     const idx = this.cur ?? this.history.length - 1;
     const h = this.history[idx];
-    if (!h) return v_flex().p(14).text_size(12).text_color(t.dim).child(this.status === "error" ? this.error : this.token ? "Rendering the frame…" : "No screenshot of this frame yet. It shows up here as soon as an agent takes one.");
+    if (!h) return v_flex().p(14).text_size(12).text_color(t.dim).child(this.status === "error" ? this.error : this.token ? "Rendering the frame…" : this.desktopLive ? "Getting the frame from Figma desktop…" : "No screenshot of this frame yet. Open this file in the Figma desktop app (with its Dev Mode MCP server on) to watch it live, or it shows up when an agent takes a screenshot.");
     const w = Math.max(100, this.width - 24);
     const k = w / Math.max(1, h.w);
     const imgH = Math.round(h.h * k);
-    const red = t.ansi1;
-    // Skip the frame itself and anything nearly as big: an outline around the whole image says nothing.
-    const creative = this.mode() === "creative";
-    const marks = this.marks && !creative && h.ds ? h.ds.issues.filter((i) => i.box && i.box.w * k >= 4 && i.box.h * k >= 4 && i.box.w < h.w * 0.95).slice(0, 40) : [];
     const live = this.cur === null;
     const content = v_flex().pb(14)
-      .child(!h.ds ? this.agentShotCard(h) : creative ? this.paletteCard(h) : this.dsCard(h))
+      .child(this.versionCard(h))
       .child(h_flex().px(12).pt(10).gap(6).items_center()
         .child(this.button("prev", "‹", (_e, cx) => { if (idx > 0) { this.cur = idx - 1; cx.notify(); } }))
         .child(div().text_size(11.5).text_color(t.muted).child(`v${h.v} of ${this.history.length}`))
         .child(this.button("next", "›", (_e, cx) => { if (idx < this.history.length - 1) { this.cur = idx + 1 === this.history.length - 1 ? null : idx + 1; cx.notify(); } }))
-        .child(this.button("live", "Live", (_e, cx) => { this.cur = null; cx.notify(); }, live))
-        .child(div().flex_1())
-        .when(!creative && Boolean(h.ds), (e) => e.child(this.button("marks", this.marks ? "Raw marks on" : "Raw marks off", (_e, cx) => { this.marks = !this.marks; cx.notify(); }, this.marks))))
-      .child(div().mx(12).mt(8).w(w).h(imgH).relative().rounded(4).overflow_hidden().bg(t.raised)
-        .child(image(`${this.relDir()}/${h.snap}`).absolute().left(0).top(0).w(w).h(imgH))
-        .children(marks.map((m, i) => div().id(`mark-${i}`).absolute()
-          .left(Math.round(m.box.x * k) - 2).top(Math.round(m.box.y * k) - 2)
-          .w(Math.round(m.box.w * k) + 4).h(Math.round(m.box.h * k) + 4)
-          .border(1).border_dashed().border_color(red).rounded(3).tooltip(`${m.node}: ${m.what}`))));
+        .child(this.button("live", "Live", (_e, cx) => { this.cur = null; cx.notify(); }, live)))
+      .when(!h.snap, (e) => e.child(div().mx(12).mt(8).p(10).rounded(4).bg(t.raised).text_size(11.5).text_color(t.dim).child("No picture of this version.")))
+      .when(Boolean(h.snap), (e) => e.child(div().mx(12).mt(8).w(w).h(imgH).relative().rounded(4).overflow_hidden().bg(t.raised)
+        .child(image(`${this.relDir()}/${h.snap}`).absolute().left(0).top(0).w(w).h(imgH))));
     return this.scroll("preview-scroll", content);
   }
 
-  historyView() {
-    const t = theme();
-    const names = [...new Set(this.history.flatMap((h) => h.agents))];
-    const rows = this.history.map((h, i) => ({ h, i })).reverse().filter(({ h }) => !this.filter || h.agents.includes(this.filter));
-    const shown = this.cur ?? this.history.length - 1;
-    const creative = this.mode() === "creative";
-    const content = v_flex().p(12).gap(2)
-      .when(names.length > 0, (e) => e.child(h_flex().flex_wrap().gap(5).pb(8).children(names.map((n) =>
-        h_flex().id(`ag-${n}`).h(22).px(8).gap(5).items_center().rounded(11).border(1)
-          .border_color(this.filter === n ? this.color(n) : t.border).bg(this.filter === n ? t.selected : t.background)
-          .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { this.filter = this.filter === n ? null : n; cx.notify(); })
-          .child(div().size(7).rounded(4).bg(this.color(n))).child(n)))))
-      .when(!rows.length, (e) => e.child(div().text_size(12).text_color(t.dim).child("No versions yet.")))
-      .children(rows.map(({ h, i }) => {
-        const c = h.agents[0] ? this.color(h.agents[0]) : t.dim;
-        return h_flex().id(`h-${h.v}`).gap(10).px(8).py(7).rounded(6).items_start()
-          .bg(i === shown ? t.selected : t.surface).hover((s) => s.bg(t.hover)).cursor_pointer()
-          .on_click((_e, cx) => { this.cur = i === this.history.length - 1 ? null : i; this.tab = "preview"; cx.notify(); })
-          .child(div().mt(4).size(9).flex_none().rounded(5).border(2).border_color(c).when(i === shown, (d) => d.bg(c)))
-          .child(v_flex().min_w(0).flex_1().gap(1)
-            .child(h_flex().gap(6).items_center()
-              .child(div().text_size(11).text_color(t.dim).child(`v${h.v}`))
-              .child(div().text_size(12).font_semibold().text_color(c).child(h.agents.join(", ") || "you")))
-            .child(div().text_size(12).text_color(t.foreground).child(h.msg))
-            .child(div().text_size(11).text_color(t.dim).child(!h.ds ? `${clock(h.at)} · screenshot from the agent's session` : creative && h.ds.palette
-              ? `${clock(h.at)} · ${h.ds.palette.colors.length} colors · ${h.ds.palette.fonts.length} fonts`
-              : `${clock(h.at)} · ${h.ds.coverage}% tokens · ${h.ds.raw} raw`)));
-      }));
-    return this.scroll("history-scroll", content);
+  // Diffs are kept per pair of versions: render runs often and a diff of a big frame isn't free.
+  diffOf(prev, cur) {
+    const k = `${cur.nodeId} ${prev?.at ?? 0} ${cur.at}`;
+    this.diffCache ??= new Map();
+    let d = this.diffCache.get(k);
+    if (!d) {
+      d = diffLines(prev?.lines ?? [], cur.lines ?? []);
+      if (this.diffCache.size > 200) this.diffCache.clear();
+      this.diffCache.set(k, d);
+    }
+    return d;
   }
 
-  tokensView() {
-    const t = theme();
-    const h = this.history[this.cur ?? this.history.length - 1];
-    if (!h) return v_flex().p(14).text_size(12).text_color(t.dim).child("No snapshot yet.");
-    const d = h.ds;
-    if (!d) return v_flex().p(14).text_size(12).text_color(t.dim).child("This version is a screenshot from an agent's session, so it has no token data. Add a Figma token to check the design system.");
-    const group = (title, count) => h_flex().pt(12).pb(4).gap(6).text_size(11).font_semibold().text_color(t.muted)
-      .child(title.toUpperCase()).child(div().text_color(t.dim).child(String(count)));
-    const row = (id, name, right, rightColor) => h_flex().id(id).py(4).gap(8).items_center()
-      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(name))
-      .child(div().flex_none().text_size(11).text_color(rightColor ?? t.dim).child(right));
-    const content = v_flex().px(12).pb(14)
-      .child(group("Variables bound", d.variables))
-      .child(div().text_size(11.5).text_color(t.dim).child("Figma's API gives variable names only on Enterprise plans, so they show as a count."))
-      .child(group("Styles", d.styles.length))
-      .children(d.styles.map((s, i) => row(`st-${i}`, s.name, `${s.type.toLowerCase()} · ${s.remote ? "library" : "local"} · ${s.uses}×`, s.remote ? t.ansi2 : t.ansi3)))
-      .child(group("Components", d.comps.length))
-      .children(d.comps.map((c, i) => row(`cp-${i}`, c.name, `${c.remote ? "library" : "local"} · ${c.uses}×`, c.remote ? t.ansi2 : t.ansi3)))
-      .child(group("Raw values", d.issues.length))
-      .children(d.issues.map((x, i) => row(`rw-${i}`, x.node, x.what, t.ansi1)));
-    return this.scroll("tokens-scroll", content);
+  // The open file's frames whose newest version changed, like a git Changes panel:
+  // M (changed) or A (first read), +added −removed lines, and the diff of the one picked.
+  changesRows() {
+    const hists = this.fileHist[this.key?.fileKey] ?? {};
+    const rows = [];
+    for (const [nodeId, hist] of Object.entries(hists)) {
+      const withLines = hist.filter((h) => h.lines);
+      const cur = withLines[withLines.length - 1];
+      if (!cur) continue;
+      const prev = withLines[withLines.length - 2];
+      const diff = this.diffOf(prev, cur);
+      if (prev && !(diff.add + diff.del)) continue;
+      const name = this.files[this.key.fileKey]?.frames?.[nodeId]?.name ?? cur.frame ?? nodeId;
+      rows.push({ nodeId, name, cur, prev, diff, status: prev ? "M" : "A" });
+    }
+    return rows.sort((a, b) => b.cur.at - a.cur.at);
+  }
+
+  changesView() {
+    const t = theme(), mono = settings().font_family ?? "JetBrains Mono", size = 11.5;
+    const rows = this.changesRows();
+    if (!rows.length) return v_flex().p(14).gap(6).text_size(12).text_color(t.dim)
+      .child("No changes yet.")
+      .child("A frame shows up here once an agent reads its design (get_design_context). Each later read that differs shows what changed, layer by layer.");
+    const sel = rows.find((r) => r.nodeId === this.changeSel) ?? rows[0];
+    const add = rows.reduce((n, r) => n + r.diff.add, 0), del = rows.reduce((n, r) => n + r.diff.del, 0);
+    const list = v_flex().px(8).pb(6)
+      .children(rows.slice(0, 40).map((r) => h_flex().id(`ch-${r.nodeId}`).h(26).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+        .bg(r === sel ? t.selected : t.surface).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.changeSel = r.nodeId; cx.notify(); })
+        .child(div().w(12).flex_none().text_size(11).text_color(r.status === "A" ? t.ansi2 : t.ansi1).child(r.status))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(r.name))
+        .when(r.diff.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${r.diff.add}`)))
+        .when(r.diff.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${r.diff.del}`)))));
+    const by = sel.cur.agents?.length ? sel.cur.agents.join(", ") : "you";
+    const hunkHead = h_flex().h(24).px(10).gap(8).items_center().bg(t.raised).text_color(t.dim).text_size(size)
+      .child(div().flex_1().min_w(0).truncate().child(`@@ ${sel.prev ? `v${sel.prev.v} → ` : ""}v${sel.cur.v} · ${by} · ${ago(sel.cur.at)} @@ ${sel.name}`))
+      .child(div().id("ch-open").flex_none().px(6).rounded(4).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+        .on_click((_e, cx) => { this.openFrame(this.key.fileKey, sel.nodeId, cx); this.tab = "preview"; }).child("Preview ›"));
+    const gutter = Math.max(2, String(sel.cur.lines.length).length) * 8 + 4;
+    const line = (r, i) => r.kind === "@"
+      ? div().id(`dl-${i}`).w_full().px(10).h(20).flex_none().truncate().bg(t.raised).text_color(t.dim).child(r.text)
+      : h_flex().id(`dl-${i}`).w_full().h(20).flex_none().gap(10).items_center()
+        .when(r.kind === "+", (e) => e.bg(t.ansi2 + "18")).when(r.kind === "-", (e) => e.bg(t.ansi1 + "18"))
+        .child(div().w(gutter).flex_none().text_right().text_color(t.dim).child(String(r.number)))
+        .child(div().w(10).flex_none().text_color(r.kind === "+" ? t.ansi2 : r.kind === "-" ? t.ansi1 : t.dim).child(r.kind === " " ? "" : r.kind))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(r.text));
+    const content = v_flex()
+      .child(h_flex().px(12).pt(10).pb(8).gap(8).items_center()
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Changes"))
+        .child(div().px(6).h(18).flex().items_center().rounded(5).border(1).border_color(t.border).text_size(11).text_color(t.dim)
+          .child(`${rows.length} frame${rows.length === 1 ? "" : "s"}`))
+        .child(div().flex_1())
+        .child(div().text_size(11).text_color(t.ansi2).child(`+${add}`))
+        .child(div().text_size(11).text_color(t.ansi1).child(`−${del}`)))
+      .child(list)
+      .child(v_flex().mx(8).mb(14).rounded(6).overflow_hidden().border(1).border_color(t.border).font_family(mono).text_size(size)
+        .child(hunkHead)
+        .children(sel.diff.rows.filter((r, i) => r.kind !== "@" || i > 0).slice(0, 400).map(line)));
+    return this.scroll("changes-scroll", content);
+  }
+
+  // Every version in the file (or this frame), newest first, as a commit graph: one lane per
+  // agent, a dot on the agent that made the version, a line while the agent has more below.
+  graphView() {
+    const t = theme(), mono = settings().font_family ?? "JetBrains Mono";
+    const hists = this.fileHist[this.key?.fileKey] ?? {};
+    const frameName = (id) => this.files[this.key.fileKey]?.frames?.[id]?.name;
+    let all = (this.graphScope === "frame" ? [this.history] : Object.values(hists)).flat()
+      .map((h) => ({ ...h, frame: frameName(h.nodeId) ?? h.frame }));
+    if (this.graphScope === "file" && !hists[this.key?.nodeId]) all = all.concat(this.history);
+    all = [...new Map(all.map((h) => [`${h.nodeId} ${h.at}`, h])).values()].sort((a, b) => b.at - a.at).slice(0, 300);
+    const who = (h) => h.agents?.[0] ?? "you";
+    const rows = all.filter((h) => !this.filter || (h.agents ?? []).includes(this.filter));
+    const lanes = [...new Set(rows.map(who))];
+    const LANE = 12, PAD = 8, ROW = 26, gw = PAD * 2 + Math.max(1, lanes.length) * LANE;
+    const first = {}, last = {};
+    rows.forEach((h, i) => { const l = lanes.indexOf(who(h)); first[l] ??= i; last[l] = i; });
+    const x = (l) => PAD + l * LANE + LANE / 2;
+    const graphCell = (h, i) => {
+      const me = lanes.indexOf(who(h));
+      return div().relative().flex_none().w(gw).h(ROW)
+        .children(lanes.map((_, l) => {
+          if (first[l] === undefined || i < first[l] || i > last[l]) return null;
+          const top = i === first[l] ? ROW / 2 : 0, bottom = i === last[l] ? ROW / 2 : ROW;
+          return div().absolute().left(x(l) - 0.75).top(top).w(1.5).h(bottom - top).bg(this.color(lanes[l]));
+        }).filter(Boolean))
+        .child(div().absolute().left(x(me) - 4).top(ROW / 2 - 4).size(8).rounded(4).bg(this.color(lanes[me]))
+          .when(this.key?.nodeId === h.nodeId && (this.cur ?? this.history.length - 1) === this.history.findIndex((x2) => x2.at === h.at), (d) => d.bg(t.background).border(2).border_color(this.color(lanes[me]))));
+    };
+    const head = (label, w) => div().when(w !== undefined, (d) => d.w(w).flex_none()).when(w === undefined, (d) => d.flex_1().min_w(0)).text_size(11).text_color(t.dim).child(label);
+    const scopeSeg = (id, label) => div().id(`gs-${id}`).h(22).px(8).flex().items_center().rounded(6).text_size(11)
+      .bg(this.graphScope === id ? t.selected : t.surface).text_color(this.graphScope === id ? t.foreground : t.dim)
+      .hover((s) => s.bg(t.hover)).cursor_pointer().on_click((_e, cx) => { this.graphScope = id; cx.notify(); }).child(label);
+    const names = [...new Set(all.map(who))];
+    const content = v_flex().pb(14)
+      .child(h_flex().px(12).pt(10).pb(6).gap(6).items_center()
+        .child(scopeSeg("file", "All frames")).child(scopeSeg("frame", "This frame"))
+        .child(div().flex_1())
+        .children(names.slice(0, 5).map((n) => h_flex().id(`ag-${n}`).h(20).px(6).gap(4).items_center().rounded(10).border(1)
+          .border_color(this.filter === n ? this.color(n) : t.border).text_size(10.5).text_color(t.foreground).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.filter = this.filter === n ? null : n; cx.notify(); })
+          .child(div().size(6).rounded(3).bg(this.color(n))).child(n))))
+      .child(h_flex().px(12).h(22).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(head("Graph", gw - 12)).child(head("Description")).child(head("Date", 34)).child(head("Author", 70)).child(head("Version", 52)))
+      .when(!rows.length, (e) => e.child(div().p(12).text_size(12).text_color(t.dim).child("No versions yet.")))
+      .children(rows.map((h, i) => {
+        const c = this.color(who(h));
+        return h_flex().id(`gr-${i}`).px(6).h(ROW).gap(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            if (this.key?.nodeId !== h.nodeId) { this.pendingAt = h.at; this.openFrame(this.key.fileKey, h.nodeId, cx); }
+            else { const k = this.history.findIndex((x2) => x2.at === h.at); this.cur = k === this.history.length - 1 ? null : k; }
+            this.tab = "preview"; cx.notify();
+          })
+          .child(graphCell(h, i))
+          .child(h_flex().flex_1().min_w(0).gap(5).items_center()
+            .when(this.graphScope === "file", (e) => e.child(div().flex_none().max_w(110).h(17).px(5).flex().items_center().rounded(4).border(1).border_color(c)
+              .text_size(10.5).text_color(t.foreground).child(div().truncate().child(h.frame ?? h.nodeId))))
+            .child(div().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(h.msg ?? "")))
+          .child(div().w(34).flex_none().text_size(11).text_color(t.dim).child(ago(h.at)))
+          .child(div().w(70).flex_none().truncate().text_size(11).text_color(t.muted).child(who(h)))
+          .child(div().w(52).flex_none().font_family(mono).text_size(10.5).text_color(t.dim)
+            .child(`v${h.v}`));
+      }));
+    return this.scroll("graph-scroll", content);
   }
 
   render(cx) {
@@ -711,13 +842,6 @@ export default class FigmaLive extends View {
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().when(Boolean(tip), (e) => e.tooltip(tip))
       .on_click(action).child(label);
 
-    const creative = inFrame && this.mode() === "creative", auto = inFrame && !this.storedMode();
-    // Picking the mode the auto choice already made keeps it automatic.
-    const modeBtn = (id, label) => {
-      const on = this.mode() === id;
-      return seg(`mode-${id}`, on && auto ? `${label} · auto` : label, on, (_e, cx) => this.setMode(id, cx),
-        id === "creative" ? "No design system: show colors, fonts and sizes in use" : "Check token coverage and raw values");
-    };
     const file = this.key ? this.files[this.key.fileKey] : null;
     const frameName = (this.key?.nodeId && file?.frames?.[this.key.nodeId]?.name) || last?.frame || "";
 
@@ -752,10 +876,9 @@ export default class FigmaLive extends View {
           .when(Boolean(last), (e2) => e2.child(div().flex_none().child(`v${last.v} · ${ago(last.at)}`))))
         .when(Boolean(this.error && this.history.length), (e2) => e2.child(div().px(12).pb(6).text_size(11).text_color(t.ansi3).child(this.error)))
         .child(h_flex().px(12).pb(8).gap(4).border_b(1).border_color(t.border)
-          .child(tabBtn("preview", "Preview")).child(tabBtn("history", `History ${this.history.length || ""}`.trim()))
-          .child(tabBtn("tokens", creative ? "In use" : "Tokens"))
-          .child(div().flex_1())
-          .child(modeBtn("system", "System")).child(modeBtn("creative", "Creative")))
-        .child(this.tab === "preview" ? this.previewView() : this.tab === "history" ? this.historyView() : creative ? this.usageView() : this.tokensView()));
+          .child(tabBtn("preview", "Preview"))
+          .child(tabBtn("changes", ((n) => `Changes${n ? ` ${n}` : ""}`)(this.changesRows().length)))
+          .child(tabBtn("graph", ((n) => `Graph${n ? ` ${n}` : ""}`)(this.history.length))))
+        .child(this.tab === "graph" ? this.graphView() : this.tab === "changes" ? this.changesView() : this.previewView()));
   }
 }

@@ -9,7 +9,7 @@ Mods and layouts for the [Herdr](https://herdr.dev) desktop app. Each folder is 
 | Folder | Kind | What it is |
 |---|---|---|
 | [`git-control/`](git-control/RECIPE.md) | layout | One **Git control** side panel: commit graph, a GitHub-style pull request list with previews, and a branch switcher. Follows the space you're in. |
-| [`figma/`](figma/RECIPE.md) | mod | Live Figma frames your agents are working on, with version history per agent, a design-system check, and a **Creative** mode for work without a design system. |
+| [`figma/`](figma/RECIPE.md) | mod | Live Figma frames your agents are working on, with real file names, version history per agent, and a commit-graph view of every change. No Figma token needed. |
 
 ### Git control
 
@@ -17,7 +17,7 @@ Mods and layouts for the [Herdr](https://herdr.dev) desktop app. Each folder is 
 
 ### Figma
 
-![Figma mod: live frames from your agents with version history and a design-system check](figma/preview.png)
+![Figma mod: live frames from your agents with version history](figma/preview.png)
 
 ## Install
 
@@ -45,6 +45,6 @@ figma/
   mods/figma-live/
 ```
 
-Both run programs (`git`, `gh`, `curl`) and use the network (GitHub, Figma). The Figma mod also reads your local Claude Code session logs to find which frames your agents are editing. Read the recipes before installing.
+Both run programs (`git`, `gh`, `curl`) and use the network (GitHub, Figma). The Figma mod also reads your agents' local session records (Claude Code, Codex, Antigravity) to find which frames they are editing. Read the recipes before installing.
 
 Apache-2.0. `tabs-graph` is derived from Herdr's own `tabs` mod (Apache-2.0).
