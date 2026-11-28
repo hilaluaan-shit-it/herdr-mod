@@ -216,6 +216,7 @@ export default class Tabs extends View {
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
       .child(panelButton("git", "Git control", "mods/git-graph/icons/graph.svg"))
       .when(Boolean(body?.children?.some(c => c.id === "figma")), el => el.child(panelButton("figma", "Figma", "mods/figma-live/frame.svg")))
+      .when(Boolean(body?.children?.some(c => c.id === "code")), el => el.child(panelButton("code", "Code", "mods/code-control/code.svg")))
       .when(Boolean(gst), el => el.child(
         h_flex().id("git-sync").h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12).text_color(t.muted)
           .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)

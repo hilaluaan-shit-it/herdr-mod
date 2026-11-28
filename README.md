@@ -10,6 +10,7 @@ Mods and layouts for the [Herdr](https://herdr.dev) desktop app. Each folder is 
 |---|---|---|
 | [`git-control/`](git-control/RECIPE.md) | layout | One **Git control** side panel: commit graph, a GitHub-style pull request list with previews, and a branch switcher. Follows the space you're in. |
 | [`figma/`](figma/RECIPE.md) | mod | Live Figma frames your agents are working on, with real file names, version history per agent, and a commit-graph view of every change. No Figma token needed. |
+| [`code/`](code/RECIPE.md) | mod | A VS Code-like, read-only code view: explorer with git marks, files in tabs with syntax highlighting, and the files your agents change, reloaded live with a diff against HEAD. |
 
 ### Git control
 
@@ -17,7 +18,11 @@ Mods and layouts for the [Herdr](https://herdr.dev) desktop app. Each folder is 
 
 ### Figma
 
-![Figma mod: live frames from your agents with version history](figma/preview.png)
+![Figma mod: live frames from your agents, with a Changes diff and version history](figma/preview.png)
+
+### Code
+
+![Code mod: explorer and read-only editor following your agents' edits](code/preview.png)
 
 ## Install
 
@@ -29,6 +34,10 @@ Read ~/.config/herdr-app/AGENTS.md, then add this layout: https://github.com/hil
 
 ```
 Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/hilaluaan-shit-it/herdr-mod/tree/main/figma
+```
+
+```
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/hilaluaan-shit-it/herdr-mod/tree/main/code
 ```
 
 Git control's Graph tab needs [rabeeh-ta/herdr-git-graph](https://github.com/rabeeh-ta/herdr-git-graph) installed as `mods/git-graph`.
@@ -43,8 +52,11 @@ git-control/
 figma/
   RECIPE.md  preview.png
   mods/figma-live/
+code/
+  RECIPE.md  preview.png
+  mods/code-control/
 ```
 
-Both run programs (`git`, `gh`, `curl`) and use the network (GitHub, Figma). The Figma mod also reads your agents' local session records (Claude Code, Codex, Antigravity) to find which frames they are editing. Read the recipes before installing.
+All three run programs (`git`, `gh`, `curl`) and use the network (GitHub, Figma); Code only runs `git` and reads files. The Figma mod also reads your agents' local session records (Claude Code, Codex, Antigravity) to find which frames they are editing. Read the recipes before installing.
 
 Apache-2.0. `tabs-graph` is derived from Herdr's own `tabs` mod (Apache-2.0).

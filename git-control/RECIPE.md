@@ -44,7 +44,7 @@ Herdr's main window with one **Git control** panel on the right that holds every
 - **Avoid loops:** call `setShared` from `render` only when the value changed, or every mod re-renders forever.
 - `gh pr view --json files` returns at most 100 files, so the detail says "100 of N".
 - Agents such as Claude Code often don't report a folder. That's why the per-space fallback exists.
-- If the toolbar has a `figma` child in `panel-body`, it also shows a **Figma** button (see the `figma` mod in this repo).
+- If `panel-body` has a `figma` or `code` child, the toolbar also shows a **Figma** or **Code** button (see the `figma` and `code` mods in this repo).
 
 ## Done when
 

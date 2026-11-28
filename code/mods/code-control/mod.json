@@ -1,0 +1,7 @@
+{
+  "place": "none",
+  "title": "Code",
+  "palette": [
+    { "title": "Code", "command": "tab.new", "args": { "mod": "code-control", "props": { "tab": true }, "name": "Code" }, "words": "editor vscode explorer source files" }
+  ]
+}
