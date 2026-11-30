@@ -129,6 +129,8 @@ export default class Code extends View {
     this.replaceInput.on("submit", (_e, cx) => this.replaceOne(cx));
     this.newInput = InputState.new({ placeholder: "Name" });
     this.newInput.on("submit", (_e, cx) => this.create(cx));
+    this.renameInput = InputState.new({ placeholder: "New name" });
+    this.renameInput.on("submit", (_e, cx) => this.rename(cx));
     this.relocate(cx);
     cx.timer.every(1000, (cx) => this.tick(cx));
   }
@@ -137,7 +139,7 @@ export default class Code extends View {
     this.ctx?.watch?.cancel();
     for (const tab of this.tabs) tab.state?.release();
     for (const s of this.sessions.values()) for (const tab of s.tabs) tab.state?.release();
-    for (const i of [this.findInput, this.searchInput, this.replaceInput, this.newInput, this.diffScroll]) i?.release();
+    for (const i of [this.findInput, this.searchInput, this.replaceInput, this.newInput, this.renameInput, this.diffScroll]) i?.release();
   }
 
   // --- find in file -------------------------------------------------------
@@ -324,7 +326,7 @@ export default class Code extends View {
         this.sessions.delete(`${loc.on ?? ""}:${root}`);
         this.tabs = back?.tabs ?? []; this.active = back?.active ?? null; this.recent = back?.recent ?? [];
         this.entries = new Map(); this.folders = back?.folders ?? new Set(); this.marks = {};
-        this.selDir = undefined; this.creating = null;
+        this.selDir = undefined; this.creating = null; this.renaming = null; this.deleting = null; this.menuFor = null;
         if (this.editing && !this.tabs.includes(this.editing)) this.editing = null;
       }
       ctx.root = root; ctx.git = top?.code === 0;
@@ -374,9 +376,9 @@ export default class Code extends View {
     ctx.branch = br.code === 0 ? br.stdout.trim() : null;
   }
 
-  // Local folders are watched; a remote one is polled.
+  // A local git repo is watched; a remote folder, or one that isn't a repo (your home folder, say), is polled.
   watch(cx, ctx) {
-    if (ctx.on) return;
+    if (ctx.on || !ctx.git) return;
     cx.spawn(async (cx) => {
       while (this.current(ctx)) {
         let paths;
@@ -409,7 +411,7 @@ export default class Code extends View {
     const now = Date.now();
     // Your own saves aren't agent changes.
     for (const [p, at] of this.selfWrites) if (now - at > 5000) this.selfWrites.delete(p);
-    files.splice(0, files.length, ...files.filter((p) => !this.selfWrites.has(p)));
+    files.splice(0, files.length, ...files.filter((p) => !this.selfWrote(p)));
     for (const p of files) {
       this.recent = this.recent.filter((r) => r.path !== p);
       this.recent.unshift({ path: p, at: now, agents: [...new Set(who)] });
@@ -436,7 +438,7 @@ export default class Code extends View {
     ctx.pollAt = Date.now() + 10000;
     cx.spawn(async (cx) => {
       await this.refresh(cx, ctx);
-      if (ctx.on) await this.reloadTabs(cx, ctx, null);   // remote: no watch, compare text
+      if (ctx.on || !ctx.git) await this.reloadTabs(cx, ctx, null);   // not watched: compare text
     });
   }
 
@@ -481,7 +483,7 @@ export default class Code extends View {
       } else {
         const ext = extOf(tab.path), indent = indentOf(value);
         tab.readonly = truncated ? "Read-only: the file is over 400 KB and shown cut." : ctx.on ? "Read-only: files on another machine can't be saved from here." : null;
-        tab.indent = indent; tab.crlf = value.includes("\r\n");
+        tab.indent = indent; tab.crlf = value.includes("\r\n"); tab.lang = LANG[ext] ?? ext;
         tab.state = EditorState.new({ language: LANG[ext] ?? ext, readonly: Boolean(tab.readonly), value, soft_wrap: this.wrap,
           tab_size: indent.size, hard_tabs: indent.hard, font_family: settings().font_family, syntax: this.syntax() });
         tab.baseline = tab.state.value();
@@ -597,6 +599,111 @@ export default class Code extends View {
     cx.notify();
   }
 
+  // A path this panel just wrote, renamed or deleted (or one inside such a folder).
+  selfWrote(p) {
+    for (const k of this.selfWrites.keys()) if (p === k || p.startsWith(k + "/")) return true;
+    return false;
+  }
+
+  // --- rename and delete --------------------------------------------------
+
+  isDir(path) {
+    const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    return Boolean(this.entries.get(parent)?.find((x) => x.name === base(path))?.dir);
+  }
+
+  startRename(path, dir, cx) {
+    if (!this.renameInput) return;
+    this.deleting = null; this.creating = null; this.menuFor = null;
+    this.renaming = { path, dir, error: null };
+    this.renameInput.set_value(base(path));
+    // Select the name without its extension, as VS Code does.
+    const name = base(path), dot = dir ? -1 : name.lastIndexOf(".");
+    this.renameInput.set_selected_range({ start: 0, end: dot > 0 ? dot : name.length });
+    this.renameInput.focus();
+    cx.notify();
+  }
+
+  rename(cx) {
+    const r = this.renaming, ctx = this.ctx;
+    if (!r || !ctx?.root) return;
+    const name = this.renameInput.value().trim().replace(/^\/+|\/+$/g, "");
+    const parent = r.path.includes("/") ? r.path.slice(0, r.path.lastIndexOf("/")) : "";
+    if (!name || name.split("/").some((x) => x === ".." || x === ".")) { r.error = "Enter a name inside the repo."; cx.notify(); return; }
+    const to = parent ? `${parent}/${name}` : name;
+    if (to === r.path) { this.renaming = null; cx.notify(); return; }
+    if (to.startsWith(r.path + "/")) { r.error = "A folder can't move inside itself."; cx.notify(); return; }
+    // Never replace something that's there (a case-only rename of the same file is fine).
+    const script = 'if [ -e "$2" ] && ! [ "$1" -ef "$2" ]; then exit 3; fi; mkdir -p "$(dirname "$2")" && mv "$1" "$2"';
+    cx.spawn(async (cx) => {
+      this.selfWrites.set(r.path, Date.now()); this.selfWrites.set(to, Date.now());
+      const res = await exec("sh", ["-c", script, "code", `${ctx.root}/${r.path}`, `${ctx.root}/${to}`], { on: ctx.on }).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (!this.current(ctx) || this.renaming !== r) return;
+      if (res.code !== 0) { r.error = res.code === 3 ? `${name} already exists.` : (res.stderr || "Couldn't rename it.").trim().split("\n")[0]; cx.notify(); return; }
+      this.renaming = null;
+      this.moved(r.path, to, ctx, cx);
+      for (let i = to.indexOf("/"); i > 0; i = to.indexOf("/", i + 1)) this.folders.add(to.slice(0, i));
+      await this.refresh(cx, ctx, ["", ...this.folders]);
+      cx.notify();
+    });
+  }
+
+  // Open tabs, drafts, expanded folders and the recent list follow a rename.
+  moved(from, to, ctx, cx) {
+    const map = (p) => (p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : null);
+    for (const tab of this.tabs) {
+      const next = map(tab.path);
+      if (!next) continue;
+      try {
+        const old = this.draftKey(tab), d = localStorage.getItem(old);
+        localStorage.removeItem(old);
+        if (this.active === tab.path) this.active = next;
+        tab.path = next;
+        if (d) localStorage.setItem(this.draftKey(tab), d);
+      } catch { if (this.active === tab.path) this.active = next; tab.path = next; }
+      // A new extension means a new language: reopen it, unless it has unsaved edits.
+      if (tab.state && !tab.dirty && tab.lang !== (LANG[extOf(next)] ?? extOf(next))) {
+        if (this.editing === tab) this.editing = null;
+        tab.state.release(); tab.state = null; tab.text = undefined;
+      }
+      cx.spawn(async (cx) => { await this.load(tab, ctx); cx.notify(); });
+    }
+    this.folders = new Set([...this.folders].map((f) => map(f) ?? f));
+    this.recent = this.recent.map((r) => ({ ...r, path: map(r.path) ?? r.path }));
+    if (this.selDir !== undefined && map(this.selDir)) this.selDir = map(this.selDir);
+  }
+
+  startDelete(path, dir, cx) {
+    this.renaming = null; this.creating = null; this.menuFor = null;
+    this.deleting = { path, dir, error: null, noTrash: false, busy: false };
+    cx.notify();
+  }
+
+  // To the Trash (macOS `trash`, or `gio trash`); without one, only after a second, explicit confirm.
+  remove(permanent, cx) {
+    const d = this.deleting, ctx = this.ctx;
+    if (!d || !ctx?.root || d.busy) return;
+    d.busy = true;
+    const script = permanent ? 'rm -rf "$1"'
+      : 'if command -v trash >/dev/null 2>&1 && [ "$(uname)" = Darwin ]; then trash "$1"; elif command -v gio >/dev/null 2>&1; then gio trash "$1"; else exit 9; fi';
+    cx.spawn(async (cx) => {
+      this.selfWrites.set(d.path, Date.now());
+      const res = await exec("sh", ["-c", script, "code", `${ctx.root}/${d.path}`], { on: ctx.on }).catch((e) => ({ code: 1, stderr: String(e) }));
+      if (!this.current(ctx) || this.deleting !== d) return;
+      d.busy = false;
+      if (res.code === 9) { d.noTrash = true; cx.notify(); return; }
+      if (res.code !== 0) { d.error = (res.stderr || "Couldn't delete it.").trim().split("\n").pop(); cx.notify(); return; }
+      this.deleting = null;
+      const gone = (p) => p === d.path || p.startsWith(d.path + "/");
+      for (const tab of [...this.tabs]) if (gone(tab.path)) this.closeTab(tab.path, cx, true);
+      this.recent = this.recent.filter((r) => !gone(r.path));
+      for (const f of [...this.folders]) if (gone(f)) { this.folders.delete(f); this.entries.delete(f); }
+      if (this.selDir !== undefined && gone(this.selDir)) this.selDir = undefined;
+      await this.refresh(cx, ctx, ["", ...this.folders]);
+      cx.notify();
+    });
+  }
+
   // --- new files and folders ---------------------------------------------
 
   // Where a new file goes: the folder last clicked in the tree, else the open file's folder, else the root.
@@ -608,6 +715,7 @@ export default class Code extends View {
 
   startCreate(kind, cx) {
     if (!this.newInput || !this.ctx?.root) return;
+    this.renaming = null; this.deleting = null;
     this.creating = { kind, dir: this.newDir(), error: null };
     this.newInput.set_value("");
     if (this.width < 520) this.showTree = true;
@@ -735,17 +843,50 @@ export default class Code extends View {
     for (const e of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${e.name}` : e.name, open = this.folders.has(path), mark = this.marks[path];
-      const on = !e.dir && path === this.active;
-      out.push(h_flex().id(`tree-${path}`).h(24).flex_none().pl(6 + depth * 14).pr(8).gap(6).items_center().rounded(5).cursor_pointer()
-        .bg(on ? t.selected : t.surface).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.selDir = e.dir ? path : prefix; return e.dir ? this.toggleFolder(path, cx) : this.open(path, cx); })
+      const on = !e.dir && path === this.active, pad = 6 + depth * 14;
+      const renaming = this.renaming?.path === path, deleting = this.deleting?.path === path;
+      const tools = !renaming && (this.hoverRow === path || this.menuFor === path || deleting) && Boolean(this.renameInput);
+      const tool = (id, icon, tip, action) => div().id(`${id}-${path}`).size(20).flex().flex_none().items_center().justify_center().rounded(4)
+        .text_color(t.dim).hover((s) => s.bg(t.raised).text_color(t.foreground)).tooltip(tip)
+        .on_click((_e, cx) => { cx.stop_propagation(); action(cx); }).child(svg(`${MOD}/${icon}.svg`).size(13));
+      out.push(h_flex().id(`tree-${path}`).h(24).flex_none().pl(pad).pr(renaming ? 4 : tools ? 2 : 8).gap(6).items_center().rounded(5).cursor_pointer()
+        .bg(on || deleting || renaming ? t.selected : t.surface).hover((s) => s.bg(t.hover))
+        .on_hover((h, cx) => { const next = h ? path : this.hoverRow === path ? null : this.hoverRow; if (next !== this.hoverRow) { this.hoverRow = next; cx.notify(); } })
+        .on_click((_e, cx) => { if (renaming) return; this.menuFor = null; this.selDir = e.dir ? path : prefix; return e.dir ? this.toggleFolder(path, cx) : this.open(path, cx); })
+        .on_mouse_down("right", (_e, cx) => { this.menuFor = this.menuFor === path ? null : path; cx.notify(); })
         .child(e.dir ? svg(`${MOD}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`${MOD}/${e.dir ? "folder" : "file"}.svg`).size(13).flex_none().text_color(t.muted))
-        .child(div().flex_1().min_w(0).truncate().text_color(mark && mark !== "•" ? this.markColor(mark, t) : t.foreground).child(e.name))
-        .when(Boolean(mark), (el) => el.child(div().flex_none().text_size(10.5).text_color(this.markColor(mark, t)).child(mark))));
+        .when(renaming, (el) => el.child(h_flex().flex_1().min_w(0).h(22).px(5).rounded(4).bg(t.background).border_1()
+          .border_color(this.renaming.error ? t.ansi1 : t.accent)
+          .child(Input.new(this.renameInput).flex_1().min_w(0).h_full().text_size(12.5).text_color(t.foreground))))
+        .when(!renaming, (el) => el.child(div().flex_1().min_w(0).truncate().text_color(mark && mark !== "•" ? this.markColor(mark, t) : t.foreground).child(e.name)))
+        .when(tools, (el) => el
+          .child(tool("rename", "pencil", "Rename (F2)", (cx) => this.startRename(path, e.dir, cx)))
+          .child(tool("delete", "trash", "Delete", (cx) => this.startDelete(path, e.dir, cx))))
+        .when(Boolean(mark) && !tools && !renaming, (el) => el.child(div().flex_none().text_size(10.5).text_color(this.markColor(mark, t)).child(mark))));
+      if (renaming && this.renaming.error) out.push(div().pl(pad + 38).pb(2).text_size(10.5).text_color(t.ansi1).child(this.renaming.error));
+      if (deleting) out.push(this.deleteRow(e, path, pad, t));
       if (e.dir && open) this.treeRows(path, depth + 1, out, t);
     }
     return out;
+  }
+
+  // Confirm under the row: what goes, and whether it can come back.
+  deleteRow(e, path, pad, t) {
+    const d = this.deleting, gone = (p) => p === path || p.startsWith(path + "/");
+    const unsaved = this.tabs.filter((x) => gone(x.path) && x.dirty).length;
+    const btn = (id, label, action, danger = false) => div().id(id).h(22).px(8).flex().flex_none().items_center().rounded(5).text_size(11.5).cursor_pointer()
+      .bg(danger ? t.ansi1 : t.raised).text_color(danger ? t.background : t.foreground).hover((s) => s.opacity(0.85)).on_click(action).child(label);
+    const what = e.dir ? `the folder ${e.name} and everything in it` : e.name;
+    const text = d.noTrash ? `This machine has no Trash. Delete ${what} permanently? This can't be undone.`
+      : `Move ${what} to the Trash?${this.marks[path] && this.marks[path] !== "D" ? ` ${e.dir ? "It holds" : "It has"} uncommitted changes.` : ""}`;
+    return v_flex().ml(pad).mr(4).mb(4).p(8).gap(6).rounded(6).bg(t.ansi1 + "1a").border_1().border_color(t.ansi1 + "55").text_size(11.5)
+      .child(div().text_color(t.foreground).child(text))
+      .when(unsaved > 0, (el) => el.child(div().text_color(t.ansi3).child(`${unsaved} open file${unsaved === 1 ? " has" : "s have"} unsaved edits that will be lost.`)))
+      .when(Boolean(d.error), (el) => el.child(div().text_color(t.ansi1).child(d.error)))
+      .child(h_flex().gap(6)
+        .child(btn("del-go", d.busy ? "Deleting…" : d.noTrash ? "Delete permanently" : "Move to Trash", (_e, cx) => this.remove(d.noTrash, cx), true))
+        .child(btn("del-cancel", "Cancel", (_e, cx) => { this.deleting = null; cx.notify(); })));
   }
 
   // A line with the matches of `q` marked.
@@ -823,7 +964,9 @@ export default class Code extends View {
       .when(!searching, (e) => e.child(v_flex().id("explorer-scroll").flex_1().min_h(0).overflow_y_scrollbar().px(4).pb(8)
         .child(label("CHANGED BY AGENTS"))
         .when(!recent.length, (e) => e.child(div().px(8).pb(4).text_size(11.5).text_color(t.dim)
-          .child(this.ctx?.on ? "Not watched on a remote machine. Files still refresh every 10 s." : "Files your agents change here show up as they change.")))
+          .child(this.ctx?.on ? "Not watched on a remote machine. Files still refresh every 10 s."
+            : this.ctx?.root && this.ctx.git === false ? "Not a git repo, so it isn't watched. Files still refresh every 10 s."
+            : "Files your agents change here show up as they change.")))
         .children(recent.map((r) => h_flex().id(`recent-${r.path}`).h(34).flex_none().px(8).gap(8).items_center().rounded(5).cursor_pointer()
           .bg(r.path === this.active ? t.selected : t.surface).hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.open(r.path, cx, { mode: "diff" }))
@@ -1005,6 +1148,8 @@ export default class Code extends View {
         else if (k === "alt-z") { stop(); this.setWrap(!this.wrap, cx); }
         else if (k === "cmd-alt-n") { stop(); this.startCreate("file", cx); }
         else if (k === "escape" && this.creating) { stop(); this.creating = null; cx.notify(); }
+        else if (k === "escape" && (this.renaming || this.deleting || this.menuFor)) { stop(); this.renaming = null; this.deleting = null; this.menuFor = null; cx.notify(); }
+        else if (k === "f2" && !this.renaming && (this.hoverRow || this.active)) { stop(); const p = this.hoverRow ?? this.active; this.startRename(p, this.isDir(p), cx); }
         else if (k === "escape" && this.find.open) { stop(); this.closeFind(cx); }
         else if (this.find.open && k === "f3") { stop(); this.step(1, cx); }
         else if (this.find.open && k === "shift-f3") { stop(); this.step(-1, cx); }

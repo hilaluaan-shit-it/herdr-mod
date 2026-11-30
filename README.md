@@ -57,6 +57,6 @@ code/
   mods/code-control/
 ```
 
-All three run programs (`git`, `gh`, `curl`) and use the network (GitHub, Figma); Code only runs `git` and reads files, and writes only when you save or create one. The Figma mod also reads your agents' local session records (Claude Code, Codex, Antigravity) to find which frames they are editing. Read the recipes before installing.
+All three run programs (`git`, `gh`, `curl`) and use the network (GitHub, Figma); Code only runs `git` and reads files, and writes only when you save, create, rename or delete one (deletes go to the Trash). The Figma mod also reads your agents' local session records (Claude Code, Codex, Antigravity) to find which frames they are editing. Read the recipes before installing.
 
 Apache-2.0. `tabs-graph` is derived from Herdr's own `tabs` mod (Apache-2.0).
