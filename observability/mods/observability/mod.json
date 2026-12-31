@@ -1,0 +1,1 @@
+{ "place": "none", "title": "Observability", "palette": [{ "title": "Observability", "command": "mod.open", "args": { "name": "observability" }, "words": "spend context tokens health errors" }], "overlay": { "width": 380, "height": 320 } }
